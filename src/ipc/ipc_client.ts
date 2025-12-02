@@ -1,4 +1,5 @@
 import type { IpcRenderer } from "electron";
+import axios from "axios";
 import {
   type ChatSummary,
   ChatSummariesSchema,
@@ -81,6 +82,9 @@ import type {
 import { showError } from "@/lib/toast";
 import { DeepLinkData } from "./deep_link_data";
 
+const activeStreams = new Map<number, AbortController>();
+
+
 export interface ChatStreamCallbacks {
   onUpdate: (messages: Message[]) => void;
   onEnd: (response: ChatResponseEnd) => void;
@@ -124,6 +128,7 @@ export class IpcClient {
     }
   >;
   private mcpConsentHandlers: Map<string, (payload: any) => void>;
+  private backendUrl = "http://localhost:8000/api";
   private constructor() {
     this.ipcRenderer = (window as any).electron.ipcRenderer as IpcRenderer;
     this.chatStreams = new Map();
@@ -314,7 +319,8 @@ export class IpcClient {
 
   public async getChat(chatId: number): Promise<Chat> {
     try {
-      const data = await this.ipcRenderer.invoke("get-chat", chatId);
+      // const data = await this.ipcRenderer.invoke("get-chat", chatId);
+      const { data } = await axios.get(`${this.backendUrl}/chats/${chatId}`);
       return data;
     } catch (error) {
       showError(error);
@@ -325,7 +331,10 @@ export class IpcClient {
   // Get all chats
   public async getChats(appId?: number): Promise<ChatSummary[]> {
     try {
-      const data = await this.ipcRenderer.invoke("get-chats", appId);
+      // const data = await this.ipcRenderer.invoke("get-chats", appId);
+      const { data } = await axios.get(`${this.backendUrl}/chats`, {
+        params: { appId },
+      });
       return ChatSummariesSchema.parse(data);
     } catch (error) {
       showError(error);
@@ -339,7 +348,11 @@ export class IpcClient {
     query: string,
   ): Promise<ChatSearchResult[]> {
     try {
-      const data = await this.ipcRenderer.invoke("search-chats", appId, query);
+      // const data = await this.ipcRenderer.invoke("search-chats", appId, query);
+      const { data } = await axios.get(
+        `${this.backendUrl}/search/chats/${appId}`,
+        { params: { query } },
+      );
       return ChatSearchResultsSchema.parse(data);
     } catch (error) {
       showError(error);
@@ -408,93 +421,92 @@ export class IpcClient {
     } = options;
     this.chatStreams.set(chatId, { onUpdate, onEnd, onError });
 
-    // Handle file attachments if provided
-    if (attachments && attachments.length > 0) {
-      // Process each file attachment and convert to base64
-      Promise.all(
-        attachments.map(async (attachment) => {
-          return new Promise<{
-            name: string;
-            type: string;
-            data: string;
-            attachmentType: "upload-to-codebase" | "chat-context";
-          }>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => {
-              resolve({
-                name: attachment.file.name,
-                type: attachment.file.type,
-                data: reader.result as string,
-                attachmentType: attachment.type,
-              });
-            };
-            reader.onerror = () =>
-              reject(new Error(`Failed to read file: ${attachment.file.name}`));
-            reader.readAsDataURL(attachment.file);
+    const abortController = new AbortController();
+    activeStreams.set(chatId, abortController);
+
+    fetch(`${this.backendUrl}/chat/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt,
+        chatId,
+        redo,
+        selectedComponents,
+        attachments,
+      }),
+      signal: abortController.signal,
+    })
+      .then((response) => {
+        if (!response.body) {
+          throw new Error("Response body is empty");
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        const push = () => {
+          reader.read().then(({ done, value }) => {
+            if (done) {
+              onEnd({ chatId, updatedFiles: false, extraFiles: [], extraFilesError: "" });
+              activeStreams.delete(chatId);
+              return;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            const parts = buffer.split("\n\n");
+            buffer = parts.pop() || "";
+            for (const part of parts) {
+              if (part.startsWith("data: ")) {
+                const data = JSON.parse(part.substring(6));
+                onUpdate(data.messages);
+              }
+            }
+            push();
           });
-        }),
-      )
-        .then((fileDataArray) => {
-          // Use invoke to start the stream and pass the chatId and attachments
-          this.ipcRenderer
-            .invoke("chat:stream", {
-              prompt,
-              chatId,
-              redo,
-              selectedComponents,
-              attachments: fileDataArray,
-            })
-            .catch((err) => {
-              console.error("Error streaming message:", err);
-              showError(err);
-              onError(String(err));
-              this.chatStreams.delete(chatId);
-            });
-        })
-        .catch((err) => {
+        };
+        push();
+      })
+      .catch((err) => {
+        if (err.name !== "AbortError") {
           console.error("Error streaming message:", err);
           showError(err);
           onError(String(err));
-          this.chatStreams.delete(chatId);
-        });
-    } else {
-      // No attachments, proceed normally
-      this.ipcRenderer
-        .invoke("chat:stream", {
-          prompt,
-          chatId,
-          redo,
-          selectedComponents,
-        })
-        .catch((err) => {
-          console.error("Error streaming message:", err);
-          showError(err);
-          onError(String(err));
-          this.chatStreams.delete(chatId);
-        });
-    }
+        }
+        activeStreams.delete(chatId);
+      });
   }
 
   // Method to cancel an ongoing stream
   public cancelChatStream(chatId: number): void {
-    this.ipcRenderer.invoke("chat:cancel", chatId);
+    // this.ipcRenderer.invoke("chat:cancel", chatId);
+    const controller = activeStreams.get(chatId);
+    if (controller) {
+      controller.abort();
+      activeStreams.delete(chatId);
+    }
   }
 
   // Create a new chat for an app
   public async createChat(appId: number): Promise<number> {
-    return this.ipcRenderer.invoke("create-chat", appId);
+    // return this.ipcRenderer.invoke("create-chat", appId);
+    const { data } = await axios.post(`${this.backendUrl}/chats/${appId}`);
+    return data;
   }
 
   public async updateChat(params: UpdateChatParams): Promise<void> {
-    return this.ipcRenderer.invoke("update-chat", params);
+    // return this.ipcRenderer.invoke("update-chat", params);
+    await axios.put(`${this.backendUrl}/chats/${params.chatId}`, params);
   }
 
   public async deleteChat(chatId: number): Promise<void> {
-    await this.ipcRenderer.invoke("delete-chat", chatId);
+    // await this.ipcRenderer.invoke("delete-chat", chatId);
+    await axios.delete(`${this.backendUrl}/chats/${chatId}`);
   }
 
   public async deleteMessages(chatId: number): Promise<void> {
-    await this.ipcRenderer.invoke("delete-messages", chatId);
+    // await this.ipcRenderer.invoke("delete-messages", chatId);
+    await axios.delete(`${this.backendUrl}/chats/${chatId}/messages`);
   }
 
   // Open an external URL using the default browser
